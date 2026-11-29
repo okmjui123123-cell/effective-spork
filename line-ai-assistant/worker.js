@@ -340,7 +340,12 @@ async function fetchLineImage(messageId, env) {
   });
 
   if (!response.ok) {
-    throw new Error(`LINE content fetch failed (${response.status})`);
+    // LINE 的錯誤 body 會寫明原因，只有狀態碼不夠判斷
+    const detail = await response.text().catch(() => "");
+    const probe = await probeToken(env);
+    throw new Error(
+      `LINE content fetch failed (${response.status}) ${detail} [token probe: ${probe}]`
+    );
   }
 
   const buffer = await response.arrayBuffer();
@@ -349,6 +354,19 @@ async function fetchLineImage(messageId, env) {
   }
 
   return [...new Uint8Array(buffer)];
+}
+
+/** 同一組 token 打一個已知正常的端點，用來分辨是 token 壞了還是這個端點特有的限制 */
+async function probeToken(env) {
+  try {
+    const response = await fetch("https://api.line.me/v2/bot/info", {
+      headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    });
+    const body = await response.text().catch(() => "");
+    return `${response.status} ${body.slice(0, 120)}`;
+  } catch (err) {
+    return `probe failed: ${err.message}`;
+  }
 }
 
 async function describeImage(image, env) {
