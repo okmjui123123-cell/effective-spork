@@ -117,9 +117,13 @@ export default {
     }
 
     for (const event of payload.events ?? []) {
-      if (event.type === "message" && event.message?.type === "text") {
-        // 先回 200 給 LINE，避免 webhook 逾時；實際處理在背景繼續跑
+      if (event.type !== "message") continue;
+
+      // 先回 200 給 LINE，避免 webhook 逾時；實際處理在背景繼續跑
+      if (event.message?.type === "text") {
         ctx.waitUntil(handleTextMessage(event, env, request.url));
+      } else if (event.message?.type === "image") {
+        ctx.waitUntil(handleImageMessage(event, env));
       }
     }
 
@@ -295,6 +299,114 @@ function formatWeather(location, data) {
 
 function describeCode(code) {
   return WEATHER_CODES[code] ?? "天氣狀況不明";
+}
+
+// --- 圖片辨識 ---------------------------------------------------------------
+
+const LINE_CONTENT_URL = "https://api-data.line.me/v2/bot/message";
+
+/**
+ * 依序嘗試，哪個模型可用就用哪個。
+ * 免費方案能用哪些視覺模型會變動，寫死單一個哪天被移出免費方案就整個壞掉。
+ */
+const VISION_MODELS = [
+  "@cf/llava-hf/llava-1.5-7b-hf",
+  "@cf/unum/uform-gen2-qwen-500m",
+];
+
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+
+const VISION_PROMPT =
+  "Describe this image in detail. If it contains any text, transcribe that text exactly.";
+
+async function handleImageMessage(event, env) {
+  try {
+    const image = await fetchLineImage(event.message.id, env);
+    const englishDescription = await describeImage(image, env);
+    const reply = await translateDescription(englishDescription, env);
+
+    await replyToLine(event.replyToken, reply, env);
+  } catch (err) {
+    console.error("handleImageMessage failed:", err);
+    await replyToLine(event.replyToken, imageErrorFor(err), env).catch(
+      (replyErr) => console.error("error reply failed:", replyErr)
+    );
+  }
+}
+
+async function fetchLineImage(messageId, env) {
+  const response = await fetch(`${LINE_CONTENT_URL}/${messageId}/content`, {
+    headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+  });
+
+  if (!response.ok) {
+    throw new Error(`LINE content fetch failed (${response.status})`);
+  }
+
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength > MAX_IMAGE_BYTES) {
+    throw new Error("IMAGE_TOO_LARGE");
+  }
+
+  return [...new Uint8Array(buffer)];
+}
+
+async function describeImage(image, env) {
+  const failures = [];
+
+  for (const model of VISION_MODELS) {
+    try {
+      const result = await env.AI.run(model, {
+        image,
+        prompt: VISION_PROMPT,
+        max_tokens: 512,
+      });
+
+      const text = (result?.description ?? result?.response ?? "").trim();
+      if (text) return text;
+
+      failures.push(`${model}: empty response`);
+    } catch (err) {
+      console.warn(`vision model ${model} failed:`, err.message);
+      failures.push(`${model}: ${err.message}`);
+    }
+  }
+
+  throw new Error(`ALL_VISION_MODELS_FAILED ${failures.join(" | ")}`);
+}
+
+/** 視覺模型輸出的是英文，再交給聊天模型轉成繁體中文 */
+async function translateDescription(englishDescription, env) {
+  const result = await env.AI.run(MODEL, {
+    messages: [
+      {
+        role: "system",
+        content:
+          "你是翻譯助理。把使用者提供的英文圖片描述改寫成自然的繁體中文（台灣用語），控制在五句話以內。" +
+          "如果描述裡有引號包住的文字，那是圖片中出現的文字，請原樣保留不要翻譯。只輸出改寫結果，不要加任何前言。",
+      },
+      { role: "user", content: englishDescription },
+    ],
+    max_tokens: MAX_TOKENS,
+  });
+
+  const text = (result?.response ?? "").trim();
+  return text || englishDescription;
+}
+
+function imageErrorFor(err) {
+  const message = String(err?.message ?? err);
+
+  if (message.includes("IMAGE_TOO_LARGE")) {
+    return "這張圖太大了（超過 4MB），傳小一點的再試試。";
+  }
+  if (message.includes("4006")) {
+    return "今天的免費 AI 額度用完了，台灣時間明天早上 8 點會重置。";
+  }
+  if (message.includes("ALL_VISION_MODELS_FAILED")) {
+    return `圖片辨識模型目前都不可用。\n${message.slice(0, 300)}`;
+  }
+  return "抱歉，這張圖處理失敗，請再試一次。";
 }
 
 // --- 記帳 -------------------------------------------------------------------
