@@ -145,16 +145,44 @@ async function sendToTelegram(text) {
   }
 }
 
+const FETCH_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 5000;
+const BETWEEN_FEEDS_MS = 1500;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Google 新聞偶爾會對 GitHub Actions 的 IP 回 429，通常隔幾秒就好了。
+ * 重試幾次再放棄，每次等久一點。
+ */
 async function fetchNewItems(feed, lastPubDate) {
   const parser = new Parser();
-  const parsed = await parser.parseURL(feed.url);
+  let lastError;
 
-  return parsed.items
-    .filter((item) => item.pubDate && item.title && item.link)
-    .map((item) => ({ ...item, pubDateObj: new Date(item.pubDate) }))
-    .filter((item) => !lastPubDate || item.pubDateObj > lastPubDate)
-    .sort((a, b) => a.pubDateObj - b.pubDateObj)
-    .slice(-MAX_ITEMS_PER_FEED);
+  for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
+    try {
+      const parsed = await parser.parseURL(feed.url);
+
+      return parsed.items
+        .filter((item) => item.pubDate && item.title && item.link)
+        .map((item) => ({ ...item, pubDateObj: new Date(item.pubDate) }))
+        .filter((item) => !lastPubDate || item.pubDateObj > lastPubDate)
+        .sort((a, b) => a.pubDateObj - b.pubDateObj)
+        .slice(-MAX_ITEMS_PER_FEED);
+    } catch (err) {
+      lastError = err;
+
+      if (attempt < FETCH_ATTEMPTS) {
+        const wait = RETRY_DELAY_MS * attempt;
+        console.warn(
+          `${feed.key}: attempt ${attempt} failed (${err.message}), retrying in ${wait}ms`
+        );
+        await sleep(wait);
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 async function main() {
@@ -167,14 +195,26 @@ async function main() {
   const state = await readState();
   const sections = [];
   const newState = { ...state };
+  const failedFeeds = [];
   let totalItems = 0;
 
-  for (const feed of FEEDS) {
+  for (const [index, feed] of FEEDS.entries()) {
+    // 四個請求連續打同一個網域容易觸發限流，中間隔一下
+    if (index > 0) await sleep(BETWEEN_FEEDS_MS);
+
     const lastPubDate = state[feed.key]?.lastPubDate
       ? new Date(state[feed.key].lastPubDate)
       : null;
 
-    const items = await fetchNewItems(feed, lastPubDate);
+    // 單一來源抓不到不該讓其他三類也沒得推播
+    let items;
+    try {
+      items = await fetchNewItems(feed, lastPubDate);
+    } catch (err) {
+      console.error(`${feed.key}: giving up — ${err.message}`);
+      failedFeeds.push(feed);
+      continue;
+    }
 
     if (items.length === 0) continue;
 
@@ -187,24 +227,42 @@ async function main() {
     totalItems += items.length;
   }
 
+  // 全部來源都掛了才算整體失敗，讓 CI 紅燈提醒
+  if (failedFeeds.length === FEEDS.length) {
+    throw new Error(
+      `All ${FEEDS.length} feeds failed to fetch. Nothing sent.`
+    );
+  }
+
   if (totalItems === 0) {
     console.log("No new news items since last run.");
     return;
   }
 
-  const message = [
-    formatDateHeader(),
-    ...sections,
-    `— 今日共 ${totalItems} 則`,
-  ].join("\n\n");
+  const footer =
+    failedFeeds.length > 0
+      ? `— 今日共 ${totalItems} 則（${failedFeeds
+          .map((feed) => feed.label)
+          .join("、")} 抓取失敗）`
+      : `— 今日共 ${totalItems} 則`;
+
+  const message = [formatDateHeader(), ...sections, footer].join("\n\n");
 
   await sendToTelegram(message);
   await writeState(newState);
 
-  console.log(`Sent ${totalItems} news item(s) to Telegram.`);
+  console.log(
+    `Sent ${totalItems} news item(s) to Telegram.` +
+      (failedFeeds.length > 0 ? ` ${failedFeeds.length} feed(s) failed.` : "")
+  );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exitCode = 1;
-});
+main()
+  .then(() => {
+    // rss-parser 會留著沒關的連線，等它自己逾時要四分鐘；活該做完就收工
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
