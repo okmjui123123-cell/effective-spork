@@ -92,6 +92,12 @@ const WEATHER_CODES = {
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/export") {
+      return handleExport(request, env);
+    }
+
     if (request.method !== "POST") {
       return new Response("LINE AI assistant is running.", { status: 200 });
     }
@@ -113,7 +119,7 @@ export default {
     for (const event of payload.events ?? []) {
       if (event.type === "message" && event.message?.type === "text") {
         // 先回 200 給 LINE，避免 webhook 逾時；實際處理在背景繼續跑
-        ctx.waitUntil(handleTextMessage(event, env));
+        ctx.waitUntil(handleTextMessage(event, env, request.url));
       }
     }
 
@@ -147,11 +153,23 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-async function handleTextMessage(event, env) {
+async function handleTextMessage(event, env, requestUrl) {
   const userId = event.source?.userId;
   const userText = event.message.text;
 
   try {
+    // 記帳指令先攔截，不經過 AI，也不寫進聊天記錄
+    const expenseReply = await handleExpenseCommand(
+      userText,
+      userId,
+      env,
+      requestUrl
+    );
+    if (expenseReply) {
+      await replyToLine(event.replyToken, expenseReply, env);
+      return;
+    }
+
     const history = await loadHistory(env, userId);
     const messages = [...history, { role: "user", content: userText }];
 
@@ -277,6 +295,292 @@ function formatWeather(location, data) {
 
 function describeCode(code) {
   return WEATHER_CODES[code] ?? "天氣狀況不明";
+}
+
+// --- 記帳 -------------------------------------------------------------------
+
+const EXPENSE_TTL_SECONDS = 60 * 60 * 24 * 400;
+const EXPORT_LINK_TTL_MS = 30 * 60 * 1000;
+const RECENT_IN_SUMMARY = 5;
+
+/**
+ * 「午餐 120」「記帳 星巴克150」「加油 800元」都算一筆。
+ * 品項不得含數字，否則「123」這種純數字訊息會被誤判成記帳。
+ */
+const EXPENSE_PATTERN =
+  /^(?:記帳\s*)?([^\d]{1,20}?)\s*\$?(\d{1,9}(?:\.\d{1,2})?)\s*(?:元|塊)?$/;
+
+/** 問句不該被當成記帳，例如「這包多少錢 300 嗎」 */
+const QUESTION_MARKERS = ["嗎", "呢", "?", "？"];
+
+const CATEGORY_RULES = [
+  ["飲食", ["早餐", "午餐", "晚餐", "宵夜", "點心", "咖啡", "星巴克", "飲料", "便當", "餐", "吃", "麥當勞", "超商", "全家", "小七", "飲"]],
+  ["交通", ["加油", "油錢", "停車", "捷運", "公車", "高鐵", "台鐵", "計程車", "uber", "過路費", "車票", "機票", "油資"]],
+  ["居家", ["房租", "水費", "電費", "瓦斯", "網路費", "電話費", "管理費", "租金"]],
+  ["醫療", ["醫生", "診所", "醫院", "藥", "健檢", "看牙", "掛號"]],
+  ["娛樂", ["電影", "遊戲", "唱歌", "展覽", "門票", "旅遊", "住宿", "書"]],
+  ["購物", ["衣服", "鞋", "網購", "蝦皮", "momo", "百貨", "日用品", "生活用品"]],
+];
+
+function categorize(item) {
+  const text = item.toLowerCase();
+  for (const [category, keywords] of CATEGORY_RULES) {
+    if (keywords.some((keyword) => text.includes(keyword))) return category;
+  }
+  return "其他";
+}
+
+function taipeiParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+
+  const get = (type) => parts.find((part) => part.type === type)?.value ?? "";
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    month: `${get("year")}-${get("month")}`,
+    time: `${get("hour")}:${get("minute")}`,
+  };
+}
+
+const money = (amount) => `$${amount.toLocaleString("en-US")}`;
+
+async function loadExpenses(env, userId, month) {
+  if (!env.CHAT_HISTORY || !userId) return [];
+  try {
+    const raw = await env.CHAT_HISTORY.get(`expense:${userId}:${month}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.error("loadExpenses failed:", err);
+    return [];
+  }
+}
+
+async function saveExpenses(env, userId, month, records) {
+  await env.CHAT_HISTORY.put(
+    `expense:${userId}:${month}`,
+    JSON.stringify(records),
+    { expirationTtl: EXPENSE_TTL_SECONDS }
+  );
+
+  // 記下有資料的月份，匯出時才知道要撈哪幾個月
+  const indexKey = `expense-months:${userId}`;
+  const raw = await env.CHAT_HISTORY.get(indexKey);
+  const months = new Set(raw ? JSON.parse(raw) : []);
+
+  if (!months.has(month)) {
+    months.add(month);
+    await env.CHAT_HISTORY.put(
+      indexKey,
+      JSON.stringify([...months].sort()),
+      { expirationTtl: EXPENSE_TTL_SECONDS }
+    );
+  }
+}
+
+async function listMonths(env, userId) {
+  try {
+    const raw = await env.CHAT_HISTORY.get(`expense-months:${userId}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.sort() : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 記帳相關的指令先攔下來，攔不到才交給 AI 聊天。
+ * 回傳 null 代表這則訊息不是記帳指令。
+ */
+async function handleExpenseCommand(userText, userId, env, requestUrl) {
+  if (!env.CHAT_HISTORY || !userId) return null;
+
+  const text = userText.trim();
+
+  if (/^(匯出|輸出)(帳目|記帳|excel|全部)?$/i.test(text)) {
+    return exportLink(env, userId, requestUrl);
+  }
+
+  if (/^(刪除|刪掉|取消)(上一筆|最後一筆|上筆)$/.test(text)) {
+    return deleteLastExpense(env, userId);
+  }
+
+  if (/(花多少|花了多少|支出|帳目|花費|記帳查詢|這個月花|本月花)/.test(text)) {
+    return summarizeExpenses(env, userId);
+  }
+
+  if (QUESTION_MARKERS.some((marker) => text.includes(marker))) return null;
+
+  const match = text.match(EXPENSE_PATTERN);
+  if (!match) return null;
+
+  return recordExpense(env, userId, match[1].trim(), Number(match[2]));
+}
+
+async function recordExpense(env, userId, item, amount) {
+  if (!item || !Number.isFinite(amount) || amount <= 0) return null;
+
+  const now = taipeiParts();
+  const records = await loadExpenses(env, userId, now.month);
+  const category = categorize(item);
+
+  records.push({
+    date: now.date,
+    time: now.time,
+    item,
+    amount,
+    category,
+  });
+  await saveExpenses(env, userId, now.month, records);
+
+  const total = records.reduce((sum, record) => sum + record.amount, 0);
+  const monthLabel = Number(now.month.slice(5));
+
+  return `已記錄 ${item} ${money(amount)}（${category}）\n${monthLabel}月累計 ${money(total)}，共 ${records.length} 筆`;
+}
+
+async function summarizeExpenses(env, userId) {
+  const now = taipeiParts();
+  const records = await loadExpenses(env, userId, now.month);
+  const monthLabel = Number(now.month.slice(5));
+
+  if (records.length === 0) {
+    return `${monthLabel}月還沒有任何記帳紀錄。直接傳「午餐 120」就能記一筆。`;
+  }
+
+  const total = records.reduce((sum, record) => sum + record.amount, 0);
+
+  const byCategory = new Map();
+  for (const record of records) {
+    byCategory.set(
+      record.category,
+      (byCategory.get(record.category) ?? 0) + record.amount
+    );
+  }
+
+  const categoryLines = [...byCategory.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([category, sum]) => `・${category} ${money(sum)}`);
+
+  const recentLines = records
+    .slice(-RECENT_IN_SUMMARY)
+    .reverse()
+    .map((record) => `・${record.item} ${money(record.amount)}（${record.date.slice(5)}）`);
+
+  return [
+    `${monthLabel}月支出 ${money(total)}，共 ${records.length} 筆`,
+    categoryLines.join("\n"),
+    `最近幾筆：\n${recentLines.join("\n")}`,
+    "傳「匯出」可以下載 Excel 檔",
+  ].join("\n\n");
+}
+
+async function deleteLastExpense(env, userId) {
+  const now = taipeiParts();
+  const records = await loadExpenses(env, userId, now.month);
+
+  if (records.length === 0) {
+    return `${Number(now.month.slice(5))}月沒有紀錄可以刪除。`;
+  }
+
+  const removed = records.pop();
+  await saveExpenses(env, userId, now.month, records);
+
+  return `已刪除 ${removed.item} ${money(removed.amount)}`;
+}
+
+async function exportLink(env, userId, requestUrl) {
+  const months = await listMonths(env, userId);
+  if (months.length === 0) {
+    return "還沒有任何記帳紀錄可以匯出。";
+  }
+
+  const expiry = Date.now() + EXPORT_LINK_TTL_MS;
+  const signature = await signExport(userId, expiry, env.LINE_CHANNEL_SECRET);
+
+  const url = new URL("/export", requestUrl);
+  url.searchParams.set("u", userId);
+  url.searchParams.set("e", String(expiry));
+  url.searchParams.set("s", signature);
+
+  return `帳目匯出連結（30 分鐘內有效）：\n${url.toString()}\n\n下載的 CSV 檔可以直接用 Excel 開啟。`;
+}
+
+async function signExport(userId, expiry, secret) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`${userId}:${expiry}`)
+  );
+
+  return btoa(String.fromCharCode(...new Uint8Array(mac)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+async function handleExport(request, env) {
+  const url = new URL(request.url);
+  const userId = url.searchParams.get("u") ?? "";
+  const expiry = Number(url.searchParams.get("e") ?? 0);
+  const signature = url.searchParams.get("s") ?? "";
+
+  if (!Number.isFinite(expiry) || Date.now() > expiry) {
+    return new Response("連結已過期，請重新傳「匯出」取得新連結。", {
+      status: 403,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const expected = await signExport(userId, expiry, env.LINE_CHANNEL_SECRET);
+  if (!timingSafeEqual(expected, signature)) {
+    return new Response("連結無效。", {
+      status: 403,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const months = await listMonths(env, userId);
+  const rows = [];
+  for (const month of months) {
+    rows.push(...(await loadExpenses(env, userId, month)));
+  }
+
+  return new Response(toCsv(rows), {
+    headers: {
+      // BOM 不能省，否則 Excel 開中文會是亂碼
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="expenses-${taipeiParts().date}.csv"`,
+    },
+  });
+}
+
+function toCsv(rows) {
+  const escape = (value) => `"${String(value).replace(/"/g, '""')}"`;
+  const lines = [["日期", "時間", "品項", "金額", "分類"].join(",")];
+
+  for (const row of rows) {
+    lines.push(
+      [row.date, row.time, escape(row.item), row.amount, row.category].join(",")
+    );
+  }
+
+  return "﻿" + lines.join("\r\n") + "\r\n";
 }
 
 function errorMessageFor(err) {
