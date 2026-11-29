@@ -406,7 +406,9 @@ function imageErrorFor(err) {
   if (message.includes("ALL_VISION_MODELS_FAILED")) {
     return `圖片辨識模型目前都不可用。\n${message.slice(0, 300)}`;
   }
-  return "抱歉，這張圖處理失敗，請再試一次。";
+
+  // 帶上實際錯誤：這個 Worker 的 log 不一定看得到，出事時要能從對話本身判斷原因
+  return `圖片處理失敗。\n${message.slice(0, 300)}`;
 }
 
 // --- 記帳 -------------------------------------------------------------------
