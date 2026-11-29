@@ -403,6 +403,12 @@ async function handleExpenseCommand(userText, userId, env, requestUrl) {
   if (!env.CHAT_HISTORY || !userId) return null;
 
   const text = userText.trim();
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length > 1) return handleExpenseBatch(lines, userId, env);
 
   if (/^(匯出|輸出)(帳目|記帳|excel|全部)?$/i.test(text)) {
     return exportLink(env, userId, requestUrl);
@@ -416,34 +422,85 @@ async function handleExpenseCommand(userText, userId, env, requestUrl) {
     return summarizeExpenses(env, userId);
   }
 
+  const parsed = parseExpenseLine(text);
+  if (!parsed) return null;
+
+  return recordExpense(env, userId, [parsed]);
+}
+
+/** 解析單行記帳，不是記帳就回 null */
+function parseExpenseLine(text) {
   if (QUESTION_MARKERS.some((marker) => text.includes(marker))) return null;
 
   const match = text.match(EXPENSE_PATTERN);
   if (!match) return null;
 
-  return recordExpense(env, userId, match[1].trim(), Number(match[2]));
+  const item = match[1].trim();
+  const amount = Number(match[2]);
+  if (!item || !Number.isFinite(amount) || amount <= 0) return null;
+
+  return { item, amount };
 }
 
-async function recordExpense(env, userId, item, amount) {
-  if (!item || !Number.isFinite(amount) || amount <= 0) return null;
+/**
+ * 一次貼好幾行就一次記好幾筆。
+ * 多數行都不像記帳時整段放行給 AI，免得多行的提問被誤判成記帳。
+ */
+async function handleExpenseBatch(lines, userId, env) {
+  const entries = [];
+  const skipped = [];
+
+  for (const line of lines) {
+    const parsed = parseExpenseLine(line);
+    if (parsed) entries.push(parsed);
+    else skipped.push(line);
+  }
+
+  if (entries.length < Math.ceil(lines.length / 2)) return null;
+
+  return recordExpense(env, userId, entries, skipped);
+}
+
+async function recordExpense(env, userId, entries, skipped = []) {
+  if (entries.length === 0) return null;
 
   const now = taipeiParts();
   const records = await loadExpenses(env, userId, now.month);
-  const category = categorize(item);
 
-  records.push({
+  const added = entries.map(({ item, amount }) => ({
     date: now.date,
     time: now.time,
     item,
     amount,
-    category,
-  });
+    category: categorize(item),
+  }));
+
+  records.push(...added);
   await saveExpenses(env, userId, now.month, records);
 
   const total = records.reduce((sum, record) => sum + record.amount, 0);
   const monthLabel = Number(now.month.slice(5));
+  const monthTotal = `${monthLabel}月累計 ${money(total)}，共 ${records.length} 筆`;
 
-  return `已記錄 ${item} ${money(amount)}（${category}）\n${monthLabel}月累計 ${money(total)}，共 ${records.length} 筆`;
+  if (added.length === 1) {
+    const one = added[0];
+    return `已記錄 ${one.item} ${money(one.amount)}（${one.category}）\n${monthTotal}`;
+  }
+
+  const addedSum = added.reduce((sum, record) => sum + record.amount, 0);
+  const lines = [
+    `已記錄 ${added.length} 筆，合計 ${money(addedSum)}`,
+    added
+      .map((record) => `・${record.item} ${money(record.amount)}（${record.category}）`)
+      .join("\n"),
+    monthTotal,
+  ];
+
+  if (skipped.length > 0) {
+    lines.push(`（略過 ${skipped.length} 行：${skipped.join("、")}）`);
+  }
+
+  return lines.join("\n\n");
 }
 
 async function summarizeExpenses(env, userId) {
